@@ -1,4 +1,5 @@
 from django.contrib.auth.models import User
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 
@@ -26,8 +27,22 @@ class StudentProfileSerializer(serializers.ModelSerializer):
         return value
 
 
+class NestedStudentSerializer(StudentProfileSerializer):
+    """Student data written inside an internship request."""
+
+    user = None
+
+    class Meta(StudentProfileSerializer.Meta):
+        fields = ['id', 'student_id', 'full_name', 'email', 'gpa', 'major']
+        # Uniqueness is checked by the parent, which knows the profile being edited.
+        extra_kwargs = {'student_id': {'validators': []}}
+
+
 class InternshipRequestSerializer(serializers.ModelSerializer):
-    student_detail = StudentProfileSerializer(source='student', read_only=True)
+    student = serializers.PrimaryKeyRelatedField(
+        queryset=StudentProfile.objects.all(), required=False
+    )
+    student_detail = NestedStudentSerializer(source='student', required=False)
 
     class Meta:
         model = InternshipRequest
@@ -46,4 +61,69 @@ class InternshipRequestSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 "end_date": "End date must be strictly after the start date."
             })
+
+        # In nested input the profile arrives under the key "student".
+        if isinstance(data.get('student'), dict):
+            self._validate_nested(data['student'])
+        elif not self.instance and 'student' not in data:
+            raise serializers.ValidationError({
+                "student": "Send either student or student_detail."
+            })
         return data
+
+    def _validate_nested(self, profile_data):
+        if 'student' in self.initial_data:
+            raise serializers.ValidationError({
+                "student": "Send either student or student_detail, not both."
+            })
+
+        profile = self._current_profile()
+        if profile is None:
+            user = self.context['request'].user
+            if not user.is_authenticated:
+                raise serializers.ValidationError({
+                    "student_detail": "Log in to create a student profile."
+                })
+            missing = {'student_id', 'gpa', 'major'} - set(profile_data)
+            if missing:
+                raise serializers.ValidationError({
+                    "student_detail": f"Missing fields: {', '.join(sorted(missing))}"
+                })
+
+        student_id = profile_data.get('student_id')
+        others = StudentProfile.objects.filter(student_id=student_id)
+        if profile:
+            others = others.exclude(pk=profile.pk)
+        if student_id and others.exists():
+            raise serializers.ValidationError({
+                "student_detail": "This student_id is already in use."
+            })
+
+    def _current_profile(self):
+        if self.instance:
+            return self.instance.student
+        user = self.context['request'].user
+        return StudentProfile.objects.filter(user_id=user.id).first()
+
+    def _save_profile(self, profile_data):
+        profile = self._current_profile()
+        if profile is None:
+            return StudentProfile.objects.create(
+                user=self.context['request'].user, **profile_data
+            )
+        for field, value in profile_data.items():
+            setattr(profile, field, value)
+        profile.save()
+        return profile
+
+    @transaction.atomic
+    def create(self, validated_data):
+        if isinstance(validated_data.get('student'), dict):
+            validated_data['student'] = self._save_profile(validated_data['student'])
+        return super().create(validated_data)
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        if isinstance(validated_data.get('student'), dict):
+            validated_data['student'] = self._save_profile(validated_data['student'])
+        return super().update(instance, validated_data)
